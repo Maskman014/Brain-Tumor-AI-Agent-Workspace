@@ -19,13 +19,13 @@ from model_utils import load_model, predict
 
 APP_NAME = "Brain Tumor Detection"
 APP_TAG = "AI-assisted MRI screening"
-LOW_CONF = 0.75          
+LOW_CONF = 0.75
 PER_PAGE = 8
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE, "model")
 MODEL_PATH = os.path.join(MODEL_DIR, "brain_tumor_resnet_90.pth")
-UPLOADS = os.path.join(BASE, "uploads")            
+UPLOADS = os.path.join(BASE, "uploads")
 DB_PATH = os.path.join(BASE, "neuroscan.db")
 os.makedirs(UPLOADS, exist_ok=True)
 
@@ -93,13 +93,12 @@ def get_secret_key():
     p = os.path.join(BASE, "secret.key")
     if os.path.exists(p):
         return open(p).read().strip()
-    generated_key = secrets.token_hex(32)
-    return generated_key
+    return secrets.token_hex(32)
 
 app = Flask(__name__)
 app.config.update(SECRET_KEY=get_secret_key(), MAX_CONTENT_LENGTH=8 * 1024 * 1024,
-                   SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_HTTPONLY=True,
-                   PERMANENT_SESSION_LIFETIME=datetime.timedelta(days=7))
+                  SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_HTTPONLY=True,
+                  PERMANENT_SESSION_LIFETIME=datetime.timedelta(days=7))
 
 def db():
     if "db" not in g:
@@ -255,3 +254,167 @@ def analyze():
 @login_required
 def dashboard():
     uid = g.user["id"]
+    s = db().execute(
+        "SELECT COUNT(*) AS total, COALESCE(SUM(label!='Normal'),0) AS tumor, COALESCE(SUM(label='Normal'),0) AS normal, "
+        "COALESCE(SUM(uncertain),0) AS unc, AVG(confidence) AS avg FROM scans WHERE user_id=?", (uid,)).fetchone()
+    total, tumor, normal = s["total"], s["tumor"], s["normal"]
+    series = [dict(day=r["day"], tumor=r["tumor"], normal=r["normal"]) for r in db().execute(
+        "SELECT substr(created,1,10) AS day, COALESCE(SUM(label!='Normal'),0) AS tumor, "
+        "COALESCE(SUM(label='Normal'),0) AS normal FROM scans WHERE user_id=? "
+        "GROUP BY day ORDER BY day DESC LIMIT 14", (uid,))][::-1]
+    peak = max([x["tumor"] + x["normal"] for x in series] + [1])
+    for x in series:
+        x["total"] = x["tumor"] + x["normal"]
+        x["h"] = round(x["total"] / peak * 110)
+    by_type = [dict(label=r["label"], c=r["c"], pct=round(r["c"] / total * 100)) if total else dict(label=r["label"], c=r["c"], pct=0) for r in db().execute(
+        "SELECT label, COUNT(*) c FROM scans WHERE user_id=? GROUP BY label ORDER BY c DESC", (uid,))]
+    recent = [scan_dict(r) for r in db().execute(
+        "SELECT * FROM scans WHERE user_id=? ORDER BY id DESC LIMIT 5", (uid,))]
+    return render_template("dashboard.html", total=total, tumor=tumor, normal=normal,
+                           unc=s["unc"] or 0, avg=round((s["avg"] or 0) * 100, 1),
+                           tp=round(tumor / total * 100, 1) if total else 0, series=series,
+                           by_type=by_type, recent=recent, multi=len(CLASSES) > 2,
+                           types=[{**t, "tumor": t["label"] != "Normal"} for t in by_type])
+
+def history_filter():
+    q = request.args.get("q", "").strip()[:60]
+    label = request.args.get("label", "")[:30]
+    where, args = ["user_id=?"], [g.user["id"]]
+    if q:
+        where.append("(patient LIKE ? OR original_name LIKE ?)")
+        args += [f"%{q}%"] * 2
+    if label == "tumor":
+        where.append("label!='Normal'")
+    elif label:
+        where.append("label=?")
+        args.append(label)
+    return q, label, " AND ".join(where), args
+
+@app.route("/history")
+@login_required
+def history():
+    q, label, w, args = history_filter()
+    page = max(1, request.args.get("page", 1, type=int))
+    total = db().execute(f"SELECT COUNT(*) FROM scans WHERE {w}", args).fetchone()[0]
+    rows = db().execute(f"SELECT * FROM scans WHERE {w} ORDER BY id DESC LIMIT ? OFFSET ?",
+                        args + [PER_PAGE, (page - 1) * PER_PAGE]).fetchall()
+    labels = [r[0] for r in db().execute("SELECT DISTINCT label FROM scans WHERE user_id=? ORDER BY label", (g.user["id"],))]
+    opts = [("", "All results"), ("tumor", "Any tumor")] + [(l, l) for l in labels]
+    return render_template("history.html", scans=[scan_dict(r) for r in rows], q=q, label=label, labels=labels, opts=opts,
+                           page=page, pages=max(1, -(-total // PER_PAGE)), total=total)
+
+@app.route("/history.csv")
+@login_required
+def history_csv():
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "date", "patient", "file", "result", "confidence_%", "inconclusive", "all_probabilities_%"])
+    safe = lambda v: "'" + v if v and v[0] in "=+-@" else v
+    for r in db().execute("SELECT * FROM scans WHERE user_id=? ORDER BY id DESC", (g.user["id"],)):
+        d = scan_dict(r)
+        w.writerow([r["id"], r["created"], safe(r["patient"]), safe(r["original_name"]), r["label"], d["confidence"],
+                    "yes" if r["uncertain"] else "no", "; ".join(f"{p['name']} {p['pct']}" for p in d["probs"])])
+    return Response(buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=brain_tumor_history.csv"})
+
+@app.route("/report/<int:scan_id>")
+@login_required
+def report(scan_id):
+    return render_template("report.html", s=scan_dict(owned(scan_id)))
+
+@app.route("/media/<int:scan_id>/<kind>")
+@login_required
+def media(scan_id, kind):
+    if kind not in ("orig", "cam"):
+        abort(404)
+    r = owned(scan_id)
+    resp = send_from_directory(UPLOADS, f"{r['uid']}_{kind}.png")
+    resp.headers["Cache-Control"] = "private, max-age=3600"
+    return resp
+
+@app.route("/account", methods=["GET", "POST"])
+@login_required
+def account():
+    if request.method == "POST":
+        act = request.form.get("action")
+        if act == "password":
+            new = request.form.get("new", "")
+            if not check_password_hash(g.user["pw"], request.form.get("old", "")):
+                flash("Current password is incorrect.", "err")
+            elif len(new) < 6:
+                flash("New password must be at least 6 characters.", "err")
+            else:
+                db().execute("UPDATE users SET pw=? WHERE id=?", (generate_password_hash(new), g.user["id"]))
+                db().commit()
+                flash("Password updated.", "ok")
+        elif act == "clear":
+            for r in db().execute("SELECT uid FROM scans WHERE user_id=?", (g.user["id"],)).fetchall():
+                remove_files(r["uid"])
+            db().execute("DELETE FROM scans WHERE user_id=?", (g.user["id"],))
+            db().commit()
+            flash("All your scans were deleted.", "ok")
+        return redirect(url_for("account"))
+    n = db().execute("SELECT COUNT(*) FROM scans WHERE user_id=?", (g.user["id"],)).fetchone()[0]
+    return render_template("account.html", n=n)
+
+@app.route("/api/predict", methods=["POST"])
+@login_required
+def api_predict():
+    f = request.files.get("image")
+    if not f or not f.filename:
+        return jsonify(error="Please choose an MRI image."), 400
+    try:
+        img = Image.open(f.stream)
+        img.load()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        return jsonify(error="That file is not a valid image (use JPG or PNG)."), 400
+    if min(img.size) < 64:
+        return jsonify(error="Image is too small to analyse."), 400
+    img.thumbnail((1024, 1024))
+    t0 = time.time()
+    idx, probs, cam = predict(model, img)
+    ms = int((time.time() - t0) * 1000)
+    uid = uuid.uuid4().hex
+    img.convert("RGB").save(os.path.join(UPLOADS, f"{uid}_orig.png"))
+    cam.save(os.path.join(UPLOADS, f"{uid}_cam.png"))
+    conf = float(probs[idx])
+    p_normal = float(sum(p for n, p in zip(CLASSES, probs) if n == "Normal"))
+    cur = db().execute(
+        "INSERT INTO scans(user_id,uid,original_name,patient,label,confidence,p_normal,p_tumor,uncertain,ms,created,probs)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (g.user["id"], uid, os.path.basename(f.filename)[:80], request.form.get("patient", "").strip()[:60],
+         CLASSES[idx], conf, p_normal, 1 - p_normal, int(conf < LOW_CONF), ms, now(),
+         json.dumps({n: float(p) for n, p in zip(CLASSES, probs)})))
+    db().commit()
+    return jsonify(scan_dict(db().execute("SELECT * FROM scans WHERE id=?", (cur.lastrowid,)).fetchone()))
+
+@app.route("/api/delete/<int:scan_id>", methods=["POST"])
+@login_required
+def api_delete(scan_id):
+    r = owned(scan_id)
+    remove_files(r["uid"])
+    db().execute("DELETE FROM scans WHERE id=?", (scan_id,))
+    db().commit()
+    return jsonify(ok=True)
+
+@app.errorhandler(413)
+def too_big(_):
+    return jsonify(error="File too large (max 8 MB)."), 413
+
+@app.errorhandler(404)
+def not_found(_):
+    return render_template("error.html", code=404, msg="That page doesn't exist."), 404
+
+@app.errorhandler(500)
+def server_error(_):
+    return render_template("error.html", code=500, msg="Something went wrong on our side."), 500
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    try:
+        from waitress import serve
+    except ImportError:
+        app.run(host="0.0.0.0", port=port)
+    else:
+        print(f"{APP_NAME} running at http://127.0.0.1:{port}  (Ctrl+C to stop)")
+        serve(app, host="0.0.0.0", port=port, threads=4)
